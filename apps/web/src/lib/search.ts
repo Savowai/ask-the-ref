@@ -28,12 +28,47 @@ const expansions: Record<string, string[]> = {
   "offside trap": ["offside position interfering play opponent"],
   var: ["video assistant referee review check"],
   studs: ["serious foul play excessive force"],
+  sub: ["substitution substitute maximum"],
+  substitution: ["substitute maximum"],
+  linesman: ["assistant referee"],
+  "stoppage time": ["allowance for time lost additional time"],
+  "injury time": ["allowance for time lost additional time"],
+  "added time": ["allowance for time lost additional time"],
+  "half time": ["half-time interval"],
+  halftime: ["half-time interval"],
+  "extra time": ["extra time periods"],
+  pitch: ["field of play"],
+  keeper: ["goalkeeper"],
+  goalie: ["goalkeeper"],
+  shootout: ["penalties penalty shoot-out"],
+  "shoot out": ["penalties penalty shoot-out"],
 };
+
+/**
+ * Everyday questions whose governing section shares few words with the question.
+ * Each entry also marks the question as on topic.
+ */
+const authorities: { pattern: RegExp; sections: string[] }[] = [
+  { pattern: /\b(second|2nd|two|2) (yellow|booking|caution)/, sections: ["law-12/4/sending-off-offences"] },
+  { pattern: /\b(red card|sent off|sending off)/, sections: ["law-12/4/sending-off-offences"] },
+  { pattern: /\bhow many\b.*\b(sub|substitution|substitute)\b/, sections: ["law-3/2/official-competitions", "law-3/2/other-matches"] },
+  { pattern: /\bhow many\b.*\b(player|people)\b/, sections: ["law-3/1"] },
+  { pattern: /\b(half time|halftime)\b/, sections: ["law-7/2"] },
+  { pattern: /\bhow long\b.*\b(game|match|half)\b(?! time)/, sections: ["law-7/1"] },
+  { pattern: /\b(stoppage|injury|added|additional) time\b/, sections: ["law-7/3"] },
+  { pattern: /\b(big|size|dimension|long|wide|length|width)\b.*\b(pitch|field)\b/, sections: ["law-1/3", "law-1/4"] },
+  { pattern: /\b(shin ?guard|shin ?pad|jersey|jewellery|jewelry)\b|\bequipment\b.*\b(player|wear)\b|\bplayer\b.*\bequipment\b/, sections: ["law-4/2", "law-4/1"] },
+  { pattern: /\badvantage\b.*\b(rule|play|foul|referee|ref|law)\b|\bplay(ing)? advantage\b/, sections: ["law-5/3/advantage", "law-12/4/advantage"] },
+  { pattern: /\b(linesman|linesmen|assistant referee)\b/, sections: ["law-6/1"] },
+  { pattern: /\boffside\b.*\bgoal kick\b/, sections: ["law-11/3"] },
+  { pattern: /\bextra time\b/, sections: ["law-7/1", "law-10/2"] },
+];
 
 const soccerVocabulary = new Set([
   "ball", "card", "corner", "foul", "free", "goal", "goalkeeper", "handball", "ifab",
   "kick", "match", "offside", "penalty", "player", "ref", "referee", "restart", "soccer",
-  "substitute", "tackle", "throw", "var", "yellow", "red", "dogso", "football", "law",
+  "substitute", "substitution", "sub", "tackle", "throw", "var", "yellow", "red", "dogso",
+  "football", "law", "linesman", "pitch", "keeper", "goalie", "shootout",
 ]);
 
 const stopWords = new Set([
@@ -51,18 +86,43 @@ function tokens(value: string) {
   return normalize(value).split(" ").filter((token) => token.length > 1);
 }
 
+/** Drops a plural "s" so "substitutions" and "penalties" match the singular vocabulary. */
+function singular(token: string) {
+  if (token.length > 4 && token.endsWith("ies")) return `${token.slice(0, -3)}y`;
+  return token.length > 3 && token.endsWith("s") && !token.endsWith("ss") ? token.slice(0, -1) : token;
+}
+
+function singularized(value: string) {
+  return normalize(value).split(" ").map(singular).join(" ");
+}
+
+/** Whole-word phrase match, so "pen" does not fire on "open". */
+function hasPhrase(question: string, phrase: string) {
+  const padded = ` ${normalize(phrase)} `;
+  return ` ${normalize(question)} `.includes(padded) || ` ${singularized(question)} `.includes(padded);
+}
+
+function authoritySections(question: string) {
+  const forms = [normalize(question), singularized(question)];
+  return new Set(
+    authorities
+      .filter(({ pattern }) => forms.some((form) => pattern.test(form)))
+      .flatMap(({ sections }) => sections),
+  );
+}
+
 function expandedQuery(question: string) {
-  const normalized = normalize(question);
   const extras = Object.entries(expansions)
-    .filter(([phrase]) => normalized.includes(normalize(phrase)))
+    .filter(([phrase]) => hasPhrase(question, phrase))
     .flatMap(([, values]) => values);
   return `${question} ${extras.join(" ")}`;
 }
 
 export function isRulesQuestion(question: string) {
   const queryTokens = tokens(expandedQuery(question));
-  return queryTokens.some((token) => soccerVocabulary.has(token)) ||
-    Object.keys(expansions).some((phrase) => normalize(question).includes(normalize(phrase)));
+  return queryTokens.some((token) => soccerVocabulary.has(token) || soccerVocabulary.has(singular(token))) ||
+    Object.keys(expansions).some((phrase) => hasPhrase(question, phrase)) ||
+    authoritySections(question).size > 0;
 }
 
 function excerpt(body: string, queryTokens: string[]) {
@@ -84,8 +144,11 @@ export function searchCorpus(question: string, limit = 6): SearchResult[] {
   const expanded = expandedQuery(question);
   const query = normalize(expanded);
   const queryTokens = [...new Set(tokens(expanded).filter((token) => !stopWords.has(token)))];
+  const governing = authoritySections(question);
 
   return corpus
+    // Some sections are only a heading for their subsections; they hold no rule text to quote.
+    .filter((chunk) => normalize(chunk.body) !== normalize(chunk.section_title))
     .map((chunk) => {
       const title = normalize(chunk.heading_path.join(" "));
       const body = normalize(chunk.body);
@@ -103,6 +166,7 @@ export function searchCorpus(question: string, limit = 6): SearchResult[] {
       const normalizedQuestion = normalize(question);
       if (normalizedQuestion.includes("offside") && normalizedQuestion.includes("throw in") && chunk.section_key === "law-11/3") score += 50;
       if (normalizedQuestion.includes("careless") && normalizedQuestion.includes("reckless") && chunk.section_key === "law-12/1") score += 50;
+      if (governing.has(chunk.section_key)) score += 60;
       if (chunk.kind === "definition") score += 0.25;
       return { ...chunk, score, excerpt: excerpt(chunk.body, queryTokens) };
     })
